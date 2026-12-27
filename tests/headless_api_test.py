@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Headless self-test for the VR Tweak automation API.
+"""Headless self-test for the En-VR automation API.
 
-Run with the add-on on ``sys.path`` (installed extension or a staged copy)::
+Run from the checkout::
 
     blender --background --factory-startup --python tests/headless_api_test.py
 
@@ -15,26 +15,13 @@ import bmesh
 import bpy
 from mathutils import Quaternion, Vector
 
-Candidate = ("blender_vr_tweak", "bl_ext.user_default.blender_vr_tweak")
-package = None
-api = None
-for name in Candidate:
-    try:
-        pkg = importlib.import_module(name)
-        api_mod = importlib.import_module(name + ".api")
-        package, api = pkg, api_mod
-        break
-    except Exception:  # noqa: BLE001
-        continue
-if package is None or api is None:
-    raise SystemExit("VR Tweak module (with api.py) not found on sys.path")
+from pathlib import Path
 
-registered = getattr(bpy.context.preferences.addons, "get", lambda _k: None)
-if package.__name__ not in bpy.context.preferences.addons:
-    try:
-        package.register()
-    except Exception:  # noqa: BLE001
-        pass
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root.parent))
+package = importlib.import_module(root.name)
+api = importlib.import_module(root.name + ".api")
+package.register()
 
 failures = []
 

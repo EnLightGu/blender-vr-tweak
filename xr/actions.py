@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Own OpenXR action set for VR Tweak.
+"""Own OpenXR action set for En-VR.
 
 P0 only needs poses + every button/stick value, so the exact mapping can be
 measured on the real headset instead of guessed.

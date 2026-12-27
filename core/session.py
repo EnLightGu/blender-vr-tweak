@@ -3,7 +3,9 @@
 
 All geometry writes go through bmesh (mesh.py); undo stores bmesh coordinates.
 """
+from collections import deque
 import math
+import statistics
 import os
 import tempfile
 import time
@@ -11,14 +13,49 @@ import time
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
-from . import actions, mesh, overlay, panel, tip, undo
+from ..ui import overlay, panel, resources
+from ..xr import actions, tip
+from . import mesh, practice, undo
 
 LOG_PATH = os.path.join(tempfile.gettempdir(), "vrtweak-input.log")
 
+# The brush has exactly two states: off (the tip never touches the mesh) and on
+# (the tip works continuously, no trigger needed). A double tap of the right
+# trigger flips it; while the trigger is held the radius dials instead.
+BRUSH_TAP_ON = 0.70          # tap detection needs a decisive press ...
+BRUSH_TAP_OFF = 0.35         # ... and a decisive release (hysteresis)
+BRUSH_LATCH_TAP = 0.30       # a press shorter than this counts as a tap (seconds)
+BRUSH_LATCH_GAP = 0.40       # two taps within this window toggle the brush
+BRUSH_DIAL_DELAY = 0.30      # a press must outlive a tap before it dials the radius
+BRUSH_DIAL_MIN = 0.003       # radius at zero travel (released)
+BRUSH_DIAL_MAX = 0.020       # radius at full travel (pressed)
+BRUSH_PAINT_STEP = 0.0015    # repaint a live stroke only after this much tip travel
+
+# R3 cycles what the tip does. 鼓 and 吸 are one mode: the side of the surface the
+# tip is on picks the direction, so there is nothing to switch by hand.
+BRUSH_MODES = ("select", "push", "bump")
+BRUSH_MODE_LABEL = {
+    "select": "选择 / Select",
+    "push": "推 / Push",
+    "bump": "鼓吸 / Bump",
+}
+SCULPT_STEP = 0.0008         # metres of normal displacement per 20 Hz frame
+
+
 _STATE = {
     "timer": None,
+    "trace": deque(maxlen=1200),
+    "samples": deque(maxlen=600),
+    "sample_start": None,
     "last": 0.0,
-    "trigger_r": False,
+    "brush_latch": False,
+    "brush_mode": "select",
+    "sculpt": None,
+    "tap_armed": False,
+    "trigger_down_at": 0.0,
+    "last_tap_at": 0.0,
+    "paint_tip": None,
+    "paint_radius": 0.0,
     "squeeze_r": False,
     "squeeze_l": False,
     "grabbing": False,
@@ -26,6 +63,8 @@ _STATE = {
     "translate": None,
     "turn_armed": True,
     "stick_click_l": False,
+    "stick_click_r": False,
+    "tracking_lost": False,
     "pinch": None,
     "smoothing": False,
     "smooth_base": None,
@@ -71,6 +110,7 @@ def _ensure_hud(context):
         obj = bpy.data.objects.new("vrtweak_hud", curve)
         obj.hide_select = True
         obj.hide_render = True
+        resources.own(obj)
         context.scene.collection.objects.link(obj)
         _STATE["hud"] = obj
         return obj
@@ -85,15 +125,7 @@ def _update_hud(context, text, tint=(1.0, 1.0, 1.0, 1.0)):
     try:
         obj.data.body = text
         obj.data.materials.clear()
-        mat = bpy.data.materials.get("vrtweak_hud_mat")
-        if mat is None:
-            mat = bpy.data.materials.new("vrtweak_hud_mat")
-            mat.use_nodes = True
-            bsdf = next((n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
-            if bsdf:
-                bsdf.inputs["Base Color"].default_value = tint
-                bsdf.inputs["Emission Color"].default_value = tint
-                bsdf.inputs["Emission Strength"].default_value = 2.0
+        mat = overlay._material("vrtweak_hud_mat", tint)
         obj.data.materials.append(mat)
         state = context.window_manager.xr_session_state
         loc = Vector(state.viewer_pose_location)
@@ -111,7 +143,7 @@ def _remove_hud():
     obj, _STATE["hud"] = _STATE["hud"], None
     if obj is not None:
         try:
-            bpy.data.objects.remove(obj, do_unlink=True)
+            resources.remove(obj)
         except Exception:  # noqa: BLE001
             pass
 
@@ -219,6 +251,27 @@ def _is_running(context):
         return False
 
 
+def diagnostics(context):
+    """Read-only preflight repeated on each panel redraw, including after reconnect."""
+    issues = []
+    active = context.view_layer.objects.active
+    if not active or active.type != "MESH" or not active.select_get() or resources.owned(active):
+        issues.append("选中网格 / Select a mesh")
+    elif not mesh.editable_target(active):
+        issues.append("只读，请建立本地副本 / Make local copy")
+    if not getattr(bpy.app.build_options, "xr_openxr", True):
+        issues.append("需支持 OpenXR 的 Blender / OpenXR build required")
+    elif not _is_running(context):
+        issues.append("请先连接头显并打开运行时 / Start XR runtime")
+    else:
+        if not actions.ready():
+            issues.append("输入未就绪 / Reconnect controllers")
+        for hand, label in enumerate(("左手 / Left", "右手 / Right")):
+            if actions.pose(context, hand)[0] is None or actions.aim_pose(context, hand)[0] is None:
+                issues.append(label + " · 检查追踪 / Check tracking")
+    return issues
+
+
 def _toggle(context):
     area = getattr(context, "area", None)
     if area is None or area.type != "VIEW_3D":
@@ -231,6 +284,8 @@ def _toggle(context):
     try:
         with bpy.context.temp_override(window=window, area=area, region=region):
             result = bpy.ops.wm.xr_session_toggle()
+            if "CANCELLED" in result:
+                raise RuntimeError("检查头显和运行时 / Check headset and OpenXR runtime")
     except Exception as exc:  # noqa: BLE001
         result = f"EXC {exc!r}"
         raise
@@ -245,24 +300,33 @@ def _toggle(context):
 
 
 def _cleanup(context):
+    mesh.cache_queries(False)
     if _STATE["grabbing"] and _STATE["translate"] is not None:
         try:
             _STATE["translate"].cancel(context)
         except Exception:  # noqa: BLE001
             pass
-    _STATE["grabbing"] = False
-    _STATE["translate"] = None
+    pinch = _STATE.get("pinch")
+    if pinch and pinch["handler"] is not None:
+        pinch["handler"].base.cancel(context)
+    if _STATE.get("smooth_base"):
+        _STATE["smooth_base"].cancel(context)
+    _STATE.update(grabbing=False, translate=None, pinch=None, smoothing=False, smooth_base=None)
     if _STATE["timer"] is not None:
         try:
             bpy.app.timers.unregister(_STATE["timer"])
         except Exception:  # noqa: BLE001
             pass
         _STATE["timer"] = None
+    _end_sculpt(context)
+    invalidate_edits()
     panel.remove()
     overlay.remove()
     _remove_hud()
     _remove_debug()
     _remove_axis_cube()
+    resources.clear()
+    overlay.release_materials()
     actions.reset()
     try:
         context.scene.vrtweak.running = False
@@ -271,20 +335,20 @@ def _cleanup(context):
 
 
 def _purge_stale_objects():
-    """Delete vrtweak_* objects saved inside a .blend by an earlier session."""
+    """Only delete marked helpers left by an earlier session."""
     for obj in list(bpy.data.objects):
-        if obj.name.startswith("vrtweak_"):
+        if resources.owned(obj):
             try:
-                bpy.data.objects.remove(obj, do_unlink=True)
+                resources.remove(obj)
             except Exception:  # noqa: BLE001
                 pass
     # A deleted object can still be the active one, which breaks mode_set and XR ops.
     try:
         active = bpy.context.view_layer.objects.active
-        if active is None or active.name.startswith("vrtweak_"):
+        if active is None or resources.owned(active):
             candidate = next(
                 (o for o in bpy.context.scene.objects
-                 if o.type == "MESH" and not o.name.startswith("vrtweak_")),
+                 if o.type == "MESH" and not resources.owned(o)),
                 None,
             )
             bpy.context.view_layer.objects.active = candidate
@@ -301,7 +365,7 @@ def _remove_debug():
         return
     try:
         data = obj.data
-        bpy.data.objects.remove(obj, do_unlink=True)
+        resources.remove(obj)
         if data is not None and data.users == 0:
             bpy.data.curves.remove(data)
     except Exception:  # noqa: BLE001
@@ -326,6 +390,7 @@ def _ensure_debug(context):
                 break
         curve.materials.append(overlay._material("vrtweak_debug_mat", (1.0, 1.0, 1.0, 1.0), 1.0))
         obj = bpy.data.objects.new("vrtweak_debug", curve)
+        resources.own(obj)
         context.scene.collection.objects.link(obj)
         obj.hide_select = True
         obj.hide_render = False
@@ -375,14 +440,27 @@ def _begin(context):
             os.remove(LOG_PATH + suffix)
         except OSError:
             pass
-    overlay.add(context)
+    # panel.add() first: it purges marked helper objects (stale data
+    # from an earlier session). Running it after overlay.add() used to delete the
+    # brush ring / highlight that had just been created, so nothing was ever
+    # drawn at the controller tip.
     panel.add(context)
+    overlay.add(context)
     _ensure_hud(context)
     _ensure_debug(context)
     _ensure_axis_cube(context)
     _STATE.update({
         "last": 0.0,
-        "trigger_r": False,
+        "brush_latch": False,
+        "brush_mode": "select",
+        "sculpt": None,
+        "tap_armed": False,
+        "trigger_down_at": 0.0,
+        "last_tap_at": 0.0,
+        "stick_click_l": False,
+        "stick_click_r": False,
+        "paint_tip": None,
+        "paint_radius": 0.0,
         "squeeze_r": False,
         "squeeze_l": False,
         "grabbing": False,
@@ -392,7 +470,14 @@ def _begin(context):
         "ensure_tries": 0,
         "started_at": time.time(),
     })
-    _STATE["timer"] = bpy.app.timers.register(tick, first_interval=0.05, persistent=True)
+    _STATE["tracking_lost"] = False
+    _STATE["trigger_owner"] = None
+    _STATE["trace"].clear()
+    _STATE["samples"].clear()
+    _STATE["sample_start"] = None
+    mesh.cache_queries(True)
+    _STATE["timer"] = tick
+    bpy.app.timers.register(tick, first_interval=0.05)
     settings.running = True
     settings.status = "运行中 / running"
 
@@ -411,6 +496,8 @@ def _restart_session():
 
 
 def start(context):
+    if bpy.app.timers.is_registered(tick) or bpy.app.timers.is_registered(_restart_session):
+        return
     overlay.remove()
     panel.remove()
     _purge_stale_objects()
@@ -434,7 +521,7 @@ def start(context):
             _toggle(context)
         except Exception:  # noqa: BLE001
             pass
-        bpy.app.timers.register(_restart_session, first_interval=0.6, persistent=True)
+        bpy.app.timers.register(_restart_session, first_interval=0.6)
         return
     _toggle(context)
     _begin(context)
@@ -445,13 +532,17 @@ def start(context):
 
 
 def stop(context):
+    was_active = _STATE["timer"] is not None or _is_running(context)
+    if bpy.app.timers.is_registered(_restart_session):
+        bpy.app.timers.unregister(_restart_session)
     _cleanup(context)
     if _is_running(context):
         try:
             _toggle(context)
         except Exception:  # noqa: BLE001
             pass
-    mesh.leave_edit(context)
+    if was_active:
+        mesh.leave_edit(context)
     try:
         context.scene.vrtweak.status = "stopped"
     except Exception:  # noqa: BLE001
@@ -467,6 +558,7 @@ def _toast(text):
         curve.body = text
         curve.size = 0.06
         obj = bpy.data.objects.new("vrtweak_toast", curve)
+        resources.own(obj)
         scene.collection.objects.link(obj)
         state = context.window_manager.xr_session_state
         loc = Vector(state.viewer_pose_location)
@@ -476,19 +568,196 @@ def _toast(text):
         obj.location = loc + forward * 0.55 + up * 0.12
         obj.rotation_euler = (loc - obj.location).to_track_quat("Z", "Y").to_euler()
 
-        def _remove():
-            try:
-                bpy.data.objects.remove(obj, do_unlink=True)
-            except Exception:  # noqa: BLE001
-                pass
-            return None
-
-        bpy.app.timers.register(_remove, first_interval=2.0, persistent=False)
+        resources.expire(obj)
     except Exception:  # noqa: BLE001
         pass
 
 
+def _dial_radius(travel):
+    """Map trigger travel (0 = released, 1 = pressed) to a brush radius.
+
+    Linear across the 3-20 mm band; values snap to 0.5 mm so the card and the
+    debug HUD do not jitter on analog noise.
+    """
+    travel = min(max(float(travel), 0.0), 1.0)
+    value = BRUSH_DIAL_MIN + (BRUSH_DIAL_MAX - BRUSH_DIAL_MIN) * travel
+    return round(value / 0.0005) * 0.0005
+
+
+def _drag_offset(tip_loc, fine):
+    """Apply the current speed only to motion since the previous sample."""
+    delta = tip_loc - _STATE["grab_start"]
+    _STATE["grab_delta"] += delta * (0.1 if fine else 1.0)
+    _STATE["grab_start"] = tip_loc.copy()
+    return _STATE["grab_delta"]
+
+
+def _active_radius(analog):
+    """Map the usable trigger interval above the release threshold to the full dial."""
+    return _dial_radius((analog - BRUSH_TAP_OFF) / (1.0 - BRUSH_TAP_OFF))
+
+
+def _update_brush_toggle(context, settings, analog, now):
+    """Double tap the right trigger to switch the brush on or off.
+
+    A press that outlives BRUSH_LATCH_TAP is the radius dial gesture, not a tap, so
+    it never toggles. Press and release use separate thresholds: an analog trigger
+    resting near the middle of its travel jitters, and without hysteresis every
+    wobble would count as another tap.
+    """
+    armed = _STATE["tap_armed"]
+    if analog > BRUSH_TAP_ON and not armed:
+        _STATE["tap_armed"] = True
+        _STATE["trigger_down_at"] = now
+    elif armed and analog < BRUSH_TAP_OFF:
+        _STATE["tap_armed"] = False
+        if now - _STATE["trigger_down_at"] <= BRUSH_LATCH_TAP:
+            gap = now - _STATE["last_tap_at"] if _STATE["last_tap_at"] else BRUSH_LATCH_GAP + 1.0
+            if gap <= BRUSH_LATCH_GAP:
+                _STATE["last_tap_at"] = 0.0
+                _STATE["brush_latch"] = not _STATE["brush_latch"]
+                _STATE["paint_tip"] = None
+                _STATE["paint_radius"] = 0.0
+                on = _STATE["brush_latch"]
+                if on:
+                    # A live brush outside edit mode would do nothing, so turn the
+                    # double tap into "enter edit mode and start".
+                    if not mesh.objects_in_edit(context):
+                        try:
+                            mesh.try_enter_edit(context)
+                        except Exception:  # noqa: BLE001  (no mesh selected: the HUD says so)
+                            pass
+                    try:
+                        if getattr(settings, "select_action", "CLASSIC") == "CLASSIC":
+                            mesh.clear_selection(context)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    _end_sculpt(context)
+                settings.status = "笔刷开 / brush on" if on else "笔刷关 / brush off"
+                _toast("笔刷开 / Brush ON" if on else "笔刷关 / Brush OFF")
+                _haptic(context, 1, 0.40 if on else 0.25)
+            else:
+                _STATE["last_tap_at"] = now
+    return _STATE["brush_latch"]
+
+
+def history_step(context, redo=False):
+    """Never replay a snapshot underneath a live coordinate writer."""
+    if _STATE["grabbing"] or _STATE["smoothing"] or _STATE["pinch"] is not None:
+        return False
+    if _STATE.get("sculpt") is not None:
+        if redo:
+            return False
+        return cancel_stroke(context)
+    return undo.redo(context) if redo else undo.undo(context)
+
+
+def cancel_stroke(context):
+    sculpt = _STATE.get("sculpt")
+    if sculpt is None:
+        return False
+    _STATE.update(sculpt=None, brush_latch=False, paint_tip=None, tap_armed=False, last_tap_at=0.0)
+    return sculpt.base.cancel(context)
+
+
+def smooth_once(context, strength, iterations):
+    base = mesh.capture_selection(context)
+    if not base:
+        return False
+    try:
+        mesh.smooth_selection(context, strength, iterations)
+    except Exception:  # noqa: BLE001
+        # Restore partial edits before reporting an operator failure.
+        base.cancel(context)
+        raise
+    return undo.push_base(context, base)
+
+
+def _end_sculpt(context):
+    """Close the sculpt stroke: its vertex snapshot becomes one undo step."""
+    sculpt = _STATE.get("sculpt")
+    _STATE["sculpt"] = None
+    if sculpt is not None:
+        try:
+            undo.push_base(context, sculpt.base)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _cycle_brush_mode(context, settings):
+    """R3: select -> push -> bump -> select."""
+    index = BRUSH_MODES.index(_STATE["brush_mode"]) if _STATE["brush_mode"] in BRUSH_MODES else 0
+    _end_sculpt(context)
+    _STATE["brush_mode"] = BRUSH_MODES[(index + 1) % len(BRUSH_MODES)]
+    _STATE["paint_tip"] = None
+    _STATE["paint_radius"] = 0.0
+    label = BRUSH_MODE_LABEL[_STATE["brush_mode"]]
+    settings.status = f"笔刷模式 / mode: {label}"
+    return label
+
+
+def _brush_apply(context, settings, tip, now, blade_rot=None):
+    """Run one frame of whatever R3 selected at the brush tip."""
+    mode = _STATE["brush_mode"]
+    radius = settings.brush_radius
+    if mode == "select":
+        last = _STATE["paint_tip"]
+        moved = last is None or (tip - last).length > BRUSH_PAINT_STEP
+        if moved or abs(radius - _STATE["paint_radius"]) > 1e-6:
+            _STATE["paint_tip"] = tip.copy()
+            _STATE["paint_radius"] = radius
+            try:
+                action = getattr(settings, "select_action", "CLASSIC")
+                mesh.brush_select(context, tip, radius, additive=action != "REMOVE",
+                                  through=action == "CLASSIC" or settings.through, replace=action == "REPLACE")
+                settings.status = f"刷选 / select {radius * 1000.0:.1f} mm"
+            except Exception as exc:  # noqa: BLE001
+                settings.status = f"select error: {exc}"
+        return
+
+    sculpt = _STATE["sculpt"]
+    if sculpt is None:
+        if not mesh.objects_in_edit(context):
+            return
+        sculpt = mesh.Sculpt()
+        if not sculpt.begin(context):
+            return
+        _STATE["sculpt"] = sculpt
+    sculpt.mirror = getattr(settings, "mirror", "OFF")
+    sculpt.strict = getattr(settings, "strict_radius", False)
+    sculpt.connected = getattr(settings, "connected_only", False)
+    sculpt.same_facing = getattr(settings, "same_facing", False)
+    _STATE["paint_tip"] = tip.copy()
+    try:
+        detail = getattr(settings, "detail", "PUSH")
+        if mode == "push" and detail in ("MASK", "ERASE"):
+            sculpt.paint_mask(tip, radius, detail == "ERASE")
+        elif mode == "push" and detail == "SMOOTH":
+            sculpt.smooth(tip, radius, settings.smooth_strength)
+        elif mode == "push" and getattr(settings, "plane_scrape", False):
+            sculpt.scrape(tip, blade_rot, radius, overlay._BLADE_WIDTH)
+            settings.status = "刮削 / Scrape" if blade_rot else "缺少朝向 / No grip rotation"
+        elif mode == "push":
+            sculpt.grip(tip, radius)
+            settings.status = f"推 / push {radius * 1000.0:.1f} mm"
+        else:
+            # 鼓 or 吸 follows from the tip's side of the surface, shown in the HUD.
+            center = sculpt.stabilize(tip, now, getattr(settings, "stabilize", 0))
+            amount = sculpt.stroke_amount(now, SCULPT_STEP * getattr(settings, "strength", 1),
+                                          getattr(settings, "time_strength", False))
+            points = sculpt.stroke_points(center, now, radius, getattr(settings, "spacing", 0))
+            _touched, sign = sculpt.bump(center, radius, amount, points)
+            name = "鼓 / inflate" if sign > 0.0 else "吸 / deflate"
+            settings.status = f"{name} {radius * 1000.0:.1f} mm"
+    except Exception as exc:  # noqa: BLE001
+        invalidate_edits()
+        settings.status = f"雕塑中断 / Sculpt stopped: {exc}"
+
+
 def _haptic(context, hand=1, amplitude=0.6):
+    if not getattr(getattr(context.scene, "vrtweak", None), "haptics", True):
+        return
     try:
         state = context.window_manager.xr_session_state
         state.haptic_action_apply(context, actions.SET, "haptic",
@@ -497,19 +766,36 @@ def _haptic(context, hand=1, amplitude=0.6):
         pass
 
 
+def save_project(copy_path=None):
+    """Return the actual destination only after Blender confirms success."""
+    if practice.active(bpy.context):
+        return practice.export(bpy.context, copy_path)
+    path = bpy.data.filepath
+    if copy_path is not None or not path:
+        path = copy_path or os.path.expanduser(f"~/Desktop/vr-tweak-{time.time_ns()}.blend")
+        path = os.path.abspath(path)
+        result = bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+    else:
+        result = bpy.ops.wm.save_mainfile()
+    if "FINISHED" not in result:
+        raise RuntimeError("保存取消 / Save cancelled")
+    return path
+
+
 def _save_async():
+    settings = bpy.context.scene.vrtweak
     try:
-        if bpy.data.filepath:
-            bpy.ops.wm.save_mainfile()
-        else:
-            path = os.path.expanduser("~/Desktop/vr-tweak-autosave.blend")
-            bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
-        print("VR TWEAK saved")
-        _toast("已保存")
-        _haptic(bpy.context, 1, 0.8)
+        path = save_project()
     except Exception as exc:  # noqa: BLE001
-        print("VR TWEAK save failed:", exc)
-        _toast("保存失败")
+        # A failed timer save must not interrupt a live XR edit.
+        settings.status = f"保存失败 / Save failed: {exc}"
+        print(settings.status)
+        _toast("保存失败 / Save failed")
+        return None
+    settings.status = f"已保存 / Saved: {path}"
+    print(settings.status)
+    _toast(settings.status)
+    _haptic(bpy.context, 1, 0.8)
     return None
 
 
@@ -537,7 +823,8 @@ def _log_line(context, hand, label):
 
 
 def _queue_save():
-    bpy.app.timers.register(_save_async, first_interval=0.01)
+    if not bpy.app.timers.is_registered(_save_async):
+        bpy.app.timers.register(_save_async, first_interval=0.01)
 
 
 
@@ -577,6 +864,7 @@ def _make_hand_box(context, name, color, size=(0.032, 0.032, 0.070)):
     obj.color = color
     obj.hide_select = True
     obj.hide_render = False
+    resources.own(obj)
     context.scene.collection.objects.link(obj)
     return obj
 
@@ -635,7 +923,7 @@ def _remove_axis_cube():
             continue
         data = getattr(obj, "data", None)
         try:
-            bpy.data.objects.remove(obj, do_unlink=True)
+            resources.remove(obj)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -682,6 +970,26 @@ def _place_view(context):
         return False
 
 
+def _focus(context, seated=False):
+    state = context.window_manager.xr_session_state
+    if state is None:
+        return False
+    center = mesh.selection_center(context)
+    if center is None:
+        center = context.scene.cursor.location.copy()
+    forward = Quaternion(state.viewer_pose_rotation) @ Vector((0, 0, -1))
+    if seated:
+        forward.z = 0
+        if forward.length < 1e-5:
+            forward = Vector((0, 1, 0))
+        forward.normalize()
+    distance = 0.55 * max(state.navigation_scale, 1e-5)
+    target = center - forward * distance
+    shift = target - Vector(state.viewer_pose_location)
+    state.navigation_location = Vector(state.navigation_location) + shift
+    return True
+
+
 def _reset_view(context):
     state = context.window_manager.xr_session_state
     if state is None:
@@ -699,6 +1007,179 @@ def _set_panel_visible(visible):
     return _STATE["panel_visible"]
 
 
+def invalidate_edits():
+    """Drop live handles without touching objects invalidated by native history."""
+    undo.clear()
+    mesh._STATE.pop("masks", None)
+    mesh.cache_queries(_STATE["timer"] is not None)
+    _STATE.update(digits="", trigger_owner=None, tracking_lost=False, grabbing=False, translate=None, pinch=None, smoothing=False,
+                  smooth_base=None,
+                  sculpt=None, brush_latch=False, preselect=None, tap_armed=False, grab_start=None)
+
+
+def _ui_handles_stale():
+    for obj in (panel._OBJECTS.get("root"), panel._OBJECTS.get("tip"),
+                overlay._OBJECTS.get("grip"), overlay._OBJECTS.get("brush_sphere"),
+                _STATE.get("hud"), _STATE.get("debug")):
+        if obj is None:
+            continue
+        try:
+            obj.name
+        except ReferenceError:
+            return True
+    return False
+
+
+def _refresh_ui(context):
+    """Re-point session UI caches after native undo/redo replaced RNA wrappers.
+
+    The helper objects survive inside the undo snapshot, but Blender hands out
+    fresh RNA wrappers for them, so every cached handle (panel, overlay, HUD,
+    materials and data blocks) becomes a dead StructRNA and would raise
+    ReferenceError on the next tick. Rebind in place instead of recreating so
+    later undo/redo steps do not duplicate helper objects.
+    """
+    if not _ui_handles_stale():
+        return False
+    had_panel = panel._OBJECTS.get("root") is not None
+    had_overlay = overlay._OBJECTS.get("grip") is not None
+    had_hud = _STATE.get("hud") is not None
+    had_debug = _STATE.get("debug") is not None
+    if had_panel and not panel.rebind():
+        panel.remove()
+        panel.add(context)
+    if had_overlay and not overlay.rebind():
+        overlay.remove()
+        overlay.add(context)
+    if had_hud:
+        hud = bpy.data.objects.get("vrtweak_hud")
+        if hud is None:
+            _STATE["hud"] = None
+            _ensure_hud(context)
+        else:
+            _STATE["hud"] = hud
+    if had_debug:
+        debug = bpy.data.objects.get("vrtweak_debug")
+        if debug is None:
+            _STATE["debug"] = None
+            _ensure_debug(context)
+        else:
+            _STATE["debug"] = debug
+    resources.refresh()
+    return True
+
+
+def safe_removal(context, operation, backup_path=None, identity=None):
+    """Back up the current file before a destructive panel command."""
+    expected = mesh.removal_identity(context) if identity is None else identity
+    if mesh.removal_identity(context) != expected:
+        raise RuntimeError("请重新预览 / Preview again")
+    preview = mesh.preview_removal(context, operation)
+    if not preview["removed"]:
+        return 0
+    if _STATE["grabbing"] or _STATE["smoothing"] or _STATE["pinch"] or _STATE["sculpt"]:
+        raise RuntimeError("请先结束操作 / Finish current edit")
+    directory = os.path.dirname(bpy.data.filepath) or os.path.expanduser("~/Desktop")
+    path = backup_path or os.path.join(directory, f"vr-before-{operation}-{time.time_ns()}.blend")
+    if os.path.exists(path):
+        raise FileExistsError("备份已存在 / Backup exists")
+    save_project(path)
+    if not os.path.isfile(path) or mesh.removal_identity(context) != expected:
+        raise RuntimeError("备份失败或选区已改变 / Backup failed or selection changed")
+    action = mesh.delete_selected if operation == "delete" else mesh.merge_selected
+    return topology_edit(context, action)
+
+
+def topology_edit(context, action, *args):
+    """Shared topology boundary for panel commands and automation."""
+    if _STATE["grabbing"] or _STATE["smoothing"] or _STATE["pinch"] is not None:
+        raise RuntimeError("请先结束操作 / Finish current edit")
+    _end_sculpt(context)
+    undo.clear()
+    mesh._STATE.pop("masks", None)
+    return action(context, *args)
+
+
+def _tool_hint(settings):
+    if _STATE.get("digits"):
+        return _STATE.get("numeric_preview") or f"{settings.constraint} {_STATE['digits']} {settings.numeric_mode}"
+    tool = _STATE.get("translate")
+    if tool and _STATE["grabbing"]:
+        target = getattr(tool, "snap_label", "")
+        return f"↔ {tool.constraint} {target}".strip()
+    if _STATE["brush_mode"] == "select" and settings.select_action != "CLASSIC":
+        return settings.select_action + (" 穿透 / THROUGH" if settings.through else " 近侧 / NEAR")
+    if _STATE["brush_mode"] == "push" and settings.detail != "PUSH":
+        return settings.detail
+    if _STATE["brush_mode"] == "push" and settings.plane_scrape:
+        return "刮削 / Scrape"
+    return _STATE.get("feedback", "") if time.monotonic() < _STATE.get("feedback_until", 0) else ""
+
+
+def _feedback(text):
+    _STATE.update(feedback=text, feedback_until=time.monotonic() + 1.25)
+
+
+def _number_key(context, key):
+    settings = context.scene.vrtweak
+    _STATE["numeric_preview"] = ""
+    value = _STATE.get("digits", "")
+    if key == "×":
+        _STATE["digits"] = ""
+        return True
+    if key == "←":
+        value = value[:-1]
+    elif key == "-":
+        value = value[1:] if value.startswith("-") else "-" + value
+    elif key in ("?", "✓"):
+        if _STATE["grabbing"] or _STATE["pinch"] or _STATE["smoothing"] or _STATE["brush_latch"]:
+            raise ValueError("请先结束操作 / Finish edit first")
+        number = float(value)
+        mode = settings.numeric_mode
+        if not math.isfinite(number) or (mode == "SCALE" and number == 0):
+            raise ValueError("数值无效 / Invalid value")
+        if mode != "SCALE" and settings.constraint not in ("X", "Y", "Z"):
+            raise ValueError("请选择单轴 / Choose one axis")
+        tool = mesh.Pinch()
+        if not tool.begin(context, settings.pivot):
+            return False
+        axis = Vector((1, 0, 0))
+        if mode != "SCALE":
+            axis = Matrix.Identity(3)["XYZ".index(settings.constraint)]
+            if settings.orientation == "LOCAL":
+                axis = context.object.matrix_world.to_quaternion() @ axis
+        distance = number / (1000 * context.scene.unit_settings.scale_length) if mode == "MM" else 0
+        rotation = Quaternion(axis, math.radians(number)) if mode == "DEG" else None
+        if key == "?":
+            points = []
+            for obj in tool.base.targets(context):
+                center = tool.center[obj.name]
+                for co in tool.base[obj.name].values():
+                    offset = obj.matrix_world @ co - center
+                    if rotation:
+                        offset = rotation @ offset
+                    points.append(center + offset * (number if mode == "SCALE" else 1) + axis * distance)
+            if not points:
+                return False
+            mm = context.scene.unit_settings.scale_length * 1000
+            size = "×".join(f"{(max(a)-min(a))*mm:.1f}" for a in zip(*points))
+            _STATE["numeric_preview"] = f"Δ {number} mm" if mode == "MM" else size + " mm"
+            return True
+        tool.apply(context, axis * distance, number if mode == "SCALE" else 1.0, rotation)
+        _STATE["digits"] = ""
+        return undo.push_base(context, tool.base)
+    elif len(value) < 12 and (key != "." or "." not in value):
+        value += key
+    _STATE["digits"] = value
+    return True
+
+
+def _cycle_axis(settings):
+    axes = ("FREE", "X", "Y", "Z", "XY", "XZ", "YZ")
+    settings.constraint = axes[(axes.index(settings.constraint) + 1) % len(axes)]
+    return settings.constraint
+
+
 def _panel_dispatch(context):
     """Map floating-panel button ids to mesh operations."""
     settings = context.scene.vrtweak
@@ -706,23 +1187,37 @@ def _panel_dispatch(context):
     def wrap(action, label):
         def _run(ctx):
             try:
-                result = action(ctx)
-                settings.status = f"panel: {label}"
+                if action in (mesh.merge_selected, mesh.delete_selected, mesh.extrude_selected,
+                              mesh.subdivide_selected, mesh.flip_normals_selected, mesh.toggle_edit_mode):
+                    result = topology_edit(ctx, action)
+                else:
+                    result = action(ctx)
+                marker = "×" if result is False or result is None else "✓"
+                _feedback(f"{marker} {label}")
+                settings.status = f"{marker} 面板 / Panel: {label}"
                 return result
             except Exception as exc:  # noqa: BLE001
-                settings.status = f"panel {label} 失败: {exc}"
+                _feedback(f"! {label}")
+                settings.status = f"面板失败 / Panel error {label}: {exc}"
                 return None
         return _run
 
     return {
+        **{f"key{i}": wrap(lambda ctx, key=key: _number_key(ctx, key), key)
+           for i, key in enumerate(panel.KEYS)},
+        "to_select": wrap(lambda ctx: panel.go_to_page("select"), "选择 / Select"),
+        "axis": wrap(lambda ctx: _cycle_axis(settings), "约束 / Axis"),
+        "brush": wrap(lambda ctx: _cycle_brush_mode(ctx, settings), "笔刷 / Brush"),
+        "focus": wrap(_focus, "聚焦 / Focus"),
         "select_all": wrap(mesh.select_all, "全选"),
         "deselect": wrap(mesh.deselect_all, "取消选择"),
         "invert": wrap(mesh.invert_selection, "反选"),
         "linked": wrap(mesh.select_linked, "选择相连"),
         "merge": wrap(mesh.merge_selected, "合并顶点"),
         "delete": wrap(mesh.delete_selected, "删除顶点"),
-        "smooth": wrap(lambda ctx: mesh.smooth_selection(ctx, settings.smooth_strength, 2), "平滑"),
-        "undo": wrap(lambda ctx: undo.undo(ctx), "撤销"),
+        "smooth": wrap(lambda ctx: smooth_once(ctx, settings.smooth_strength, 2), "平滑"),
+        "redo": wrap(lambda ctx: history_step(ctx, redo=True), "重做"),
+        "undo": wrap(history_step, "撤销"),
         "save": wrap(lambda ctx: _queue_save(), "保存"),
         "editmode": wrap(mesh.toggle_edit_mode, "编辑模式"),
         "mode_vert": wrap(lambda ctx: mesh.set_select_mode(ctx, "VERT"), "顶点模式"),
@@ -733,7 +1228,7 @@ def _panel_dispatch(context):
         "flip_normals": wrap(mesh.flip_normals_selected, "法线翻转"),
         "reset_view": wrap(_reset_view, "重置视角"),
         "hide_panel": wrap(lambda ctx: _set_panel_visible(False), "隐藏面板"),
-        "help": wrap(lambda ctx: panel.go_to_page("help"), "帮助"),
+        "help": wrap(lambda ctx: panel.go_to_page("home" if settings.quick_home else "help"), "帮助"),
     }
 
 
@@ -781,6 +1276,7 @@ def apply_two_hand_view(pinch, left_tip, right_tip, state, invert=False):
 
 def tick():
     """Timer entry point: never let one bad frame unregister the timer."""
+    start = time.perf_counter()
     try:
         return _tick_body()
     except Exception:  # noqa: BLE001
@@ -791,6 +1287,128 @@ def tick():
         except Exception:  # noqa: BLE001
             pass
         return 0.05
+    finally:
+        previous = _STATE["sample_start"]
+        _STATE["sample_start"] = start
+        elapsed = 1000 * (time.perf_counter() - start)
+        interval = None if previous is None else 1000 * (start - previous)
+        _STATE["samples"].append((elapsed, interval))
+
+
+def timings():
+    """Summarize the last 600 timer samples on demand, outside the frame loop."""
+    result = {}
+    for i, key in enumerate(("work_ms", "interval_ms")):
+        values = sorted(pair[i] for pair in _STATE["samples"] if pair[i] is not None)
+        if values:
+            result[key] = dict(count=len(values), median=statistics.median(values),
+                               p95=values[math.ceil(len(values) * 0.95) - 1], peak=values[-1])
+    return result
+
+
+def _record(context, tracked, left=0.0, right=0.0, clicked=False):
+    if not context.scene.vrtweak.record_input:
+        return
+    _STATE["trace"].append((tracked, round(left, 4), round(right, 4), bool(clicked),
+                            _STATE["brush_mode"], _STATE["grabbing"], bool(_STATE["pinch"]), undo._STATE["commits"]))
+
+
+def replay_inputs(samples):
+    """Replay anonymous routing without changing the live tool or writing mesh data."""
+    state = {}
+    result = []
+    last_mode = None
+    changes = commits = 0
+    active = False
+    first = last = None
+    for tracked, left, right, clicked, mode, grabbing, pinch, serial in samples:
+        first = serial if first is None else first
+        last = serial
+        if not tracked:
+            state.clear()
+            result.append("lost")
+            continue
+        result.append(_route_trigger(left, right, clicked, state))
+        changes += int(last_mode is not None and last_mode != mode)
+        last_mode = mode
+        commits += int(active and not (grabbing or pinch))
+        active = grabbing or pinch
+    return dict(owners=result, mode_changes=changes, gesture_ends=commits, commits=last-first if result else 0)
+
+
+def _stable_span(pinch, axis, scale):
+    if axis.length < 0.025 * max(scale, 1e-5):
+        if pinch is not None:
+            pinch["crossed"] = True
+        return False
+    if pinch is not None:
+        previous = pinch.get("last_axis")
+        if previous is not None and previous.dot(axis) < 0:
+            pinch["crossed"] = True
+        pinch["last_axis"] = axis.copy()
+        return not pinch.get("crossed", False)
+    return True
+
+
+def _route_trigger(left, right, clicked, state=None):
+    """Keep ownership through release, including the tail of a two-hand gesture."""
+    state = _STATE if state is None else state
+    owner = state.get("trigger_owner")
+    if owner is None:
+        if clicked:
+            owner = "panel"
+        elif left > 0.55 and right > 0.55:
+            owner = "pinch"
+        elif right > 0.55:
+            owner = "brush"
+    elif owner == "brush" and left > 0.55 and right > 0.55:
+        owner = "pinch"
+    released = right < BRUSH_TAP_OFF and (owner != "pinch" or left < BRUSH_TAP_OFF)
+    state["trigger_owner"] = None if released else owner
+    if owner in ("panel", "pinch"):
+        state.update(tap_armed=False, last_tap_at=0.0)
+    return owner
+
+
+def _tracking_ready(context, left, right, hand):
+    """Freeze on loss, then close at the last valid sample after all controls release."""
+    required = (left, right) if _STATE["pinch"] else ((left, right)[hand],)
+    if any(pos is None or not all(math.isfinite(x) for x in pos) for pos in required):
+        _STATE["tracking_lost"] = True
+        context.scene.vrtweak.status = "追踪中断 / Tracking lost"
+        return False
+    if not _STATE.get("tracking_lost"):
+        return True
+    context.scene.vrtweak.status = "请松开按键 / Release controls"
+    for side, keys in enumerate((("trigger", "squeeze", "stick_click", "x_click", "y_click"),
+                                  ("trigger", "squeeze", "stick_click", "a_click", "b_click"))):
+        if any(actions.value(context, key, side) > BRUSH_TAP_OFF for key in keys):
+            return False
+    if _STATE["grabbing"]:
+        undo.push_translate(context, _STATE["translate"])
+    pinch = _STATE["pinch"]
+    if pinch and pinch["handler"] is not None:
+        undo.push_base(context, pinch["handler"].base)
+    if _STATE["smooth_base"]:
+        undo.push_base(context, _STATE["smooth_base"])
+    _end_sculpt(context)
+    panel.hide()
+    overlay.hide_rotation()
+    _STATE.update(digits="", trigger_owner=None, tracking_lost=False, grabbing=False, translate=None, grab_start=None,
+                  pinch=None, smoothing=False, smooth_base=None, brush_latch=False, tap_armed=False,
+                  last_tap_at=0.0, squeeze_l=False, squeeze_r=False, a_click=False, b_click=False,
+                  x_click=False, y_click=False, stick_click_l=False, stick_click_r=False)
+    context.scene.vrtweak.status = "追踪恢复 / Tracking restored"
+    return False
+
+
+def _refresh_selection(context):
+    revision = mesh.selection_revision(context)
+    if revision != _STATE.get("sel_revision"):
+        _STATE["sel"] = mesh.selection_geometry(context)
+        _STATE["mask_lines"] = mesh.mask_lines(context)
+        _STATE["sel_revision"] = revision
+    return _STATE["sel"]
 
 
 def _tick_body():
@@ -805,6 +1423,11 @@ def _tick_body():
             return None
         return 0.05
     _STATE["not_running"] = 0
+    try:
+        _refresh_ui(context)
+    except Exception:  # noqa: BLE001
+        # Never let a UI repair stop the 20 Hz session loop.
+        pass
 
     settings = context.scene.vrtweak
     settings.running = True
@@ -831,7 +1454,8 @@ def _tick_body():
         try:
             with open(LOG_PATH + ".hb", "a", encoding="utf-8") as fh:
                 fh.write(
-                    "frames=%d ready=%s trigger=%s y=%s panel_vis=%s panel_objs=%s gripL=%s box=%s\n" % (
+                    "frames=%d ready=%s trigger=%s y=%s panel_vis=%s panel_objs=%s gripL=%s box=%s "
+                    "brush=%s\n" % (
                         _STATE["frames"], actions.ready(),
                         actions.value(context, "trigger", 1),
                         actions.value(context, "y_click", 0),
@@ -840,6 +1464,7 @@ def _tick_body():
                         if getattr(panel, "_ALL_OBJECTS", None) else -1,
                         tuple(round(v, 2) for v in actions.pose(context, 0)[0]) if actions.pose(context, 0)[0] else None,
                         tuple(round(v, 2) for v in _AXIS["root"].matrix_world.translation) if _AXIS.get("root") else None,
+                        _STATE.get("brush_mode"),
                     )
                 )
         except Exception:  # noqa: BLE001
@@ -850,13 +1475,38 @@ def _tick_body():
     left_tip, _ = tip.read(context, 0, settings.tip_offset, settings.tip_source)
     right_tip, _ = tip.read(context, 1, settings.tip_offset, settings.tip_source)
 
+    if not _tracking_ready(context, left_tip, right_tip, hand):
+        _record(context, False)
+        return 0.05
+
+    # The putty-knife blade follows the brush hand's grip rotation.
+    blade_rot = None
+    if state is not None:
+        try:
+            blade_rot = Quaternion(state.controller_grip_rotation_get(context, hand))
+        except Exception:  # noqa: BLE001  (pose reads can be empty on the first frames)
+            blade_rot = None
+
     # Publish draw data for the XR draw handler. It must not touch bpy.context
     # itself (Blender 4.4.3 on Windows crashes on context.window_manager there).
     now = time.time()
+    analog = actions.value(context, "trigger", hand)
+    latched = _STATE["brush_latch"]
+    card_pos = None
+    card_viewer = None
+    if state is not None:
+        try:
+            card_viewer = Vector(state.viewer_pose_location)
+            grip_world = Vector(state.controller_grip_location_get(context, hand))
+            card_pos = (grip_world + Vector((0.0, 0.0, 0.035))
+                        + (card_viewer - grip_world).normalized() * 0.045)
+        except Exception:  # noqa: BLE001
+            # A card is cosmetic: XR pose reads can be empty on the first frames.
+            card_pos = None
     if now - _STATE["sel_t"] >= 0.1:
         _STATE["sel_t"] = now
         try:
-            _STATE["sel"] = mesh.selection_geometry(context)
+            _refresh_selection(context)
         except Exception:  # noqa: BLE001
             _STATE["sel"] = ((), (), ())
     _STATE["mode_name"] = (
@@ -868,6 +1518,13 @@ def _tick_body():
         overlay._prune()
     except Exception:  # noqa: BLE001
         pass
+    fallback = None
+    if _STATE["sculpt"] is not None:
+        try:
+            fallback = _STATE["sculpt"].fallback_point()
+        except (ReferenceError, RuntimeError, KeyError):
+            # A desktop edit may have invalidated the live VR stroke.
+            invalidate_edits()
     overlay.update(
         tip=tip_loc,
         grip=grip_loc,
@@ -877,10 +1534,22 @@ def _tick_body():
         points=points,
         lines=lines,
         tris=tris,
+        latch=latched,
+        brush=_STATE["brush_mode"],
+        fallback=fallback,
+        hint=_tool_hint(settings),
+        mask_lines=_STATE.get("mask_lines", ()),
+        influence=settings.proportional if _STATE["grabbing"] else 0.0,
+        stabilized=getattr(_STATE["sculpt"], "_sample", None) if settings.stabilize else None,
+        tip_rot=blade_rot,
+        tip_grip=grip_loc,
+        card=card_pos,
+        viewer=card_viewer,
     )
 
-    trigger_l = actions.value(context, "trigger", 0) > 0.55
-    trigger_r = actions.value(context, "trigger", 1) > 0.55
+    analog_l = actions.value(context, "trigger", 0)
+    analog_r = actions.value(context, "trigger", 1)
+    trigger_l, trigger_r = analog_l > 0.55, analog_r > 0.55
 
     # Floating panel (left hand) + right aim ray picking.
     y_click = actions.value(context, "y_click", 0) > 0.55
@@ -915,7 +1584,7 @@ def _tick_body():
                 grip_rot=grip_pose[1],
                 aim_loc=aim_pose[0],
                 aim_rot=aim_pose[1],
-                trigger=trigger_r,
+                trigger=trigger_r and _STATE.get("trigger_owner") is None,
                 visible=_STATE["panel_visible"],
                 dispatch=_panel_dispatch(context),
             )
@@ -931,8 +1600,14 @@ def _tick_body():
     else:
         panel.hide()
     _STATE["ui_hover"] = bool(ui.get("hover"))
-    if ui.get("clicked"):
-        settings.status = f"面板 / panel: {ui['clicked']}"
+    _record(context, True, analog_l, analog_r, ui.get("clicked"))
+    owner = _route_trigger(analog_l, analog_r, ui.get("clicked"))
+    if owner == "panel":
+        return 0.05
+    if owner != "pinch":
+        latched = _update_brush_toggle(context, settings, analog, now)
+    elif _STATE["pinch"] is None and not (trigger_l and trigger_r):
+        return 0.05
 
     try:
         squeeze_l = actions.value(context, "squeeze", 0)
@@ -943,9 +1618,10 @@ def _tick_body():
         panel_objects = getattr(panel, "_ALL_OBJECTS", None)
         panel_visible = sum(1 for o in panel_objects if not o.hide_viewport) if panel_objects else -1
         _update_debug(context, [
-            "VR Tweak 调试 / debug",
+            "En-VR 调试 / debug",
             f"帧 / frames {_STATE.get('frames', 0)}  动作集 / set {actions.ready()}",
-            f"扳机 / trigger L{trigger_l:.2f} R{trigger_r:.2f}",
+            f"扳机 / trigger L{trigger_l:.2f} R{trigger_r:.2f} 笔刷/bru"
+            f"{'ON ' if _STATE['brush_latch'] else 'off'} {_STATE['brush_mode']}",
             f"握把 / grip L{squeeze_l:.2f} R{squeeze_r:.2f}",
             f"按钮 / buttons Y{int(y_click)} A{int(a_click)} B{int(b_click)} X{int(x_click)}",
             f"面板 / panel vis{int(bool(_STATE.get('panel_visible')))} objs{panel_visible} hover{int(bool(ui.get('hover')))}",
@@ -957,7 +1633,9 @@ def _tick_body():
         pass
 
     if _STATE["hud"] is not None and tip_loc is not None and not _STATE["grabbing"] and _STATE["pinch"] is None:
-        if time.time() - _STATE.get("last_pick", 0.0) > 0.1:
+        if latched and _STATE["brush_mode"] != "select":
+            _STATE["preselect"] = None
+        elif time.time() - _STATE.get("last_pick", 0.0) > 0.1:
             _STATE["last_pick"] = time.time()
             try:
                 obj, kind, index, _dist = mesh.pick_element(context, tip_loc, settings.brush_radius)
@@ -973,16 +1651,28 @@ def _tick_body():
                 text = f"预选 / Preview: {preselect[0].name} / {mode}"
             else:
                 text = f"预选 / Preview: 无 / none ({mode})"
-        _update_hud(context, text)
+        text += f" · 视图 / View ×{state.navigation_scale:.2f}"
+        _update_hud(context, f"{text}   刷半径 / brush {settings.brush_radius * 1000.0:.1f} mm"
+                             f"   {BRUSH_MODE_LABEL.get(_STATE['brush_mode'], '')}"
+                             f"   {'笔刷开/ON' if _STATE['brush_latch'] else '双击扳机/OFF'}")
     elif _STATE["hud"] is not None:
-        _update_hud(context, "移动中" if _STATE["pinch"] is None else "双手操作中")
+        tool = _STATE["translate"]
+        if tool and _STATE["grabbing"]:
+            _update_hud(context, f"拖动 / Move · {tool.orientation} · {tool.constraint}")
+        else:
+            _update_hud(context, "双手 / Two hands")
     if trigger_l and trigger_r and left_tip is not None and right_tip is not None:
         mid = (left_tip + right_tip) * 0.5
         distance = (left_tip - right_tip).length
         pinch = _STATE["pinch"]
+        if not _stable_span(pinch, right_tip - left_tip, state.navigation_scale):
+            settings.status = "双手过近，请松开再张开 / Release and spread hands"
+            _update_hud(context, settings.status)
+            return 0.05
         if pinch is None:
+            _end_sculpt(context)
             handler = mesh.Pinch()
-            grabbed = handler.begin(context)
+            grabbed = handler.begin(context, settings.pivot)
             nav_rot = Quaternion(state.navigation_rotation) if state is not None else Quaternion()
             nav_loc = Vector(state.navigation_location) if state is not None else Vector()
             nav_scale = float(state.navigation_scale) if state is not None else 1.0
@@ -1002,6 +1692,7 @@ def _tick_body():
                 base_viewer = inv_rot @ (viewer - nav_loc) * inv_scale
             _STATE["pinch"] = {
                 "handler": handler if grabbed else None,
+                "last_axis": right_tip - left_tip,
                 "start_dist": max(distance, 1e-4),
                 "start_mid": mid.copy(),
                 "nav_loc": nav_loc,
@@ -1039,7 +1730,6 @@ def _tick_body():
                 if hand_rot is not None and angle_deg >= 0.5:
                     axis_world = (nav_rot_before @ hand_rot.axis).normalized()
                 overlay.show_rotation(mid, axis_world, angle_deg, pinch["viewer"])
-        _STATE["trigger_r"] = True
         return 0.05
     if _STATE["pinch"] is not None:
         pinch, _STATE["pinch"] = _STATE["pinch"], None
@@ -1052,7 +1742,6 @@ def _tick_body():
                 settings.status = f"pinch commit error: {exc}"
         else:
             settings.status = "视图已移动 / view moved"
-        _STATE["trigger_r"] = False
         return 0.05
 
     stick_click = actions.value(context, "stick_click", 0) > 0.55
@@ -1061,44 +1750,52 @@ def _tick_body():
         settings.status = "move: vertical" if settings.vertical_move else "move: horizontal"
         _toast("垂直移动 / Vertical" if settings.vertical_move else "水平移动 / Horizontal")
     _STATE["stick_click_l"] = stick_click
+    stick_click_r = actions.value(context, "stick_click", 1) > 0.55
+    if stick_click_r and not _STATE["stick_click_r"]:
+        label = _cycle_brush_mode(context, settings)
+        _toast(f"笔刷模式 / {label}")
+        _haptic(context, 1, 0.30)
+    _STATE["stick_click_r"] = stick_click_r
     if state is not None and not _STATE["grabbing"]:
         try:
             _navigate(context, state, 0.05)
         except Exception as exc:  # noqa: BLE001
             settings.status = f"nav error: {exc}"
 
-    trigger = actions.value(context, "trigger", hand) > 0.55
     squeeze_r = actions.value(context, "squeeze", 1) > 0.55
     squeeze_l = actions.value(context, "squeeze", 0) > 0.55
     fine = actions.value(context, "trigger", 0) > 0.55
 
-    # 1) brush selection while the right trigger is held
-    if tip_loc is not None and trigger and not _STATE["ui_hover"]:
-        radius = settings.brush_radius
-        try:
-            if not _STATE["trigger_r"]:
-                mesh.clear_selection(context)
-                obj, kind, index, _dist = mesh.pick_element(context, tip_loc, radius)
-                if obj is not None:
-                    mesh.select_element(context, obj, kind, index, additive=True)
-                    settings.status = f"selected {kind} on {obj.name}"
-                else:
-                    mesh.brush_select(context, tip_loc, radius, additive=True)
-                    settings.status = "刷选中 / selecting"
-            elif settings.brush_multi:
-                mesh.brush_select(context, tip_loc, radius, additive=True)
-        except Exception as exc:  # noqa: BLE001
-            settings.status = f"select error: {exc}"
-    _STATE["trigger_r"] = trigger
+    # 1) brush: the trigger only switches it on/off and dials the radius; the tip
+    # does the work. Holding the trigger past the tap window means "dialing": the
+    # radius follows the travel and nothing is applied, otherwise the growing brush
+    # would smear a trail across whatever the tip happens to point at.
+    if latched and not (_STATE["grabbing"] or _STATE["smoothing"]):
+        dialing = _STATE["tap_armed"] and now - _STATE["trigger_down_at"] >= BRUSH_DIAL_DELAY
+        if dialing:
+            if _STATE["sculpt"]:
+                _STATE["sculpt"]._sample = None
+            dialed = _active_radius(analog)
+            if abs(dialed - settings.brush_radius) > 1e-6:
+                settings.brush_radius = dialed
+                settings.status = f"调半径 / dialing {dialed * 1000.0:.1f} mm"
+        elif tip_loc is not None and not _STATE["ui_hover"]:
+            _brush_apply(context, settings, tip_loc, now, blade_rot)
+    else:
+        _end_sculpt(context)
 
     # 2) grab selected vertices with the right squeeze
-    if squeeze_r and not _STATE["squeeze_r"] and tip_loc is not None:
+    if squeeze_r and not _STATE["squeeze_r"] and tip_loc is not None and not _STATE["smoothing"]:
         sel = mesh.selection(context)
         if sel:
+            _end_sculpt(context)
             _STATE["translate"] = mesh.Translate()
-            if _STATE["translate"].begin(context):
+            if _STATE["translate"].begin(context, settings.constraint, settings.orientation):
+                _STATE["translate"].proportional(context, settings.proportional, settings.linked_falloff)
+                _STATE["translate"].configure_snap(context, settings, tip_loc)
                 _STATE["grabbing"] = True
                 _STATE["grab_start"] = tip_loc.copy()
+                _STATE["grab_delta"] = Vector()
                 settings.status = "拖动中 / grabbing"
     if not squeeze_r and _STATE["squeeze_r"] and _STATE["grabbing"]:
         try:
@@ -1109,11 +1806,8 @@ def _tick_body():
         _STATE["grabbing"] = False
         _STATE["translate"] = None
     if _STATE["grabbing"] and tip_loc is not None and _STATE["grab_start"] is not None:
-        delta = tip_loc - _STATE["grab_start"]
-        if fine:
-            delta *= 0.1
         try:
-            _STATE["translate"].apply(context, delta)
+            _STATE["translate"].apply(context, _drag_offset(tip_loc, fine))
         except Exception as exc:  # noqa: BLE001
             settings.status = f"move error: {exc}"
     _STATE["squeeze_r"] = squeeze_r
@@ -1125,6 +1819,7 @@ def _tick_body():
 
     if a_click and not _STATE["a_click"] and not _STATE["grabbing"] and _STATE["pinch"] is None:
         if mesh.selection(context):
+            _end_sculpt(context)
             _STATE["smooth_base"] = mesh.capture_selection(context)
             _STATE["smoothing"] = True
             settings.status = "smoothing"
@@ -1147,7 +1842,7 @@ def _tick_body():
 
     if b_click and not _STATE["b_click"]:
         settings.status = "保存中 / saving..."
-        bpy.app.timers.register(_save_async, first_interval=0.01)
+        _queue_save()
     _STATE["b_click"] = b_click
 
     if x_click and not _STATE["x_click"]:
@@ -1162,7 +1857,7 @@ def _tick_body():
     # 4) left squeeze = undo
     if squeeze_l and not _STATE["squeeze_l"]:
         try:
-            settings.status = "undo" if undo.undo(context) else "nothing to undo"
+            settings.status = "undo" if history_step(context) else "nothing to undo"
         except Exception as exc:  # noqa: BLE001
             settings.status = f"undo error: {exc}"
     _STATE["squeeze_l"] = squeeze_l

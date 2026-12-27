@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Programmatic API for VR Tweak: drive the add-on without VR controllers.
+"""Programmatic API for En-VR: drive the add-on without VR controllers.
 
 Two use cases:
 
@@ -28,7 +28,8 @@ import math
 import bpy
 from mathutils import Quaternion, Vector
 
-from . import mesh, panel, session, undo
+from .core import mesh, session, undo
+from .ui import panel
 
 
 class SimNav:
@@ -69,6 +70,29 @@ def sim_viewer(location=None, rotation=None):
     return _NAV
 
 
+def measurements():
+    """Selection dimensions, two-point length or angle at the second of three points."""
+    return mesh.measurements(bpy.context)
+
+
+def input_trace():
+    return tuple(session._STATE["trace"])
+
+
+def replay_inputs(samples):
+    return session.replay_inputs(samples)
+
+
+def timings():
+    """Callback work and interval, not display FPS or end-to-end latency."""
+    return session.timings()
+
+
+def diagnostics():
+    """Return current mesh, runtime and controller setup issues."""
+    return session.diagnostics(bpy.context)
+
+
 def status():
     """Snapshot of the add-on state (safe to call from anywhere)."""
     context = bpy.context
@@ -86,7 +110,7 @@ def status():
         "edit_objects": [obj.name for obj in mesh.objects_in_edit(context)],
         "selected_verts": sum(len(verts) for verts in selection.values()),
         "status": settings.status if settings is not None else "",
-        "panel_buttons": [key for key, _label, _col, _row in panel.BUTTONS],
+        "panel_buttons": panel_buttons(),
         "nav_location": [round(v, 4) for v in _NAV.navigation_location],
         "nav_rotation_deg": round(math.degrees(_NAV.navigation_rotation.angle), 3),
         "nav_scale": round(_NAV.navigation_scale, 4),
@@ -102,7 +126,7 @@ def enter_edit():
 
 
 def leave_edit():
-    mesh.leave_edit(bpy.context)
+    session.topology_edit(bpy.context, mesh.leave_edit)
     return bpy.context.mode
 
 
@@ -126,19 +150,23 @@ def select_linked():
     return status()["selected_verts"]
 
 
+def preview_removal(operation, dist=1e-4):
+    """Preview delete or merge without changing the current edit."""
+    return mesh.preview_removal(bpy.context, operation, dist)
+
+
 def merge_selected(dist=1e-4):
-    return mesh.merge_selected(bpy.context, dist)
+    return session.topology_edit(bpy.context, mesh.merge_selected, dist)
 
 
 def delete_selected():
-    return mesh.delete_selected(bpy.context)
+    return session.topology_edit(bpy.context, mesh.delete_selected)
 
 
 def smooth_selection(strength=None, iterations=2):
     settings = bpy.context.scene.vrtweak
     value = settings.smooth_strength if strength is None else float(strength)
-    mesh.smooth_selection(bpy.context, value, iterations)
-    return True
+    return session.smooth_once(bpy.context, value, iterations)
 
 
 def pick(point, radius=0.02):
@@ -176,12 +204,17 @@ def scale_selection(factor):
     return True
 
 
+def cancel_stroke():
+    """Restore the active sculpt stroke without creating history."""
+    return session.cancel_stroke(bpy.context)
+
+
 def undo_once():
-    return undo.undo(bpy.context)
+    return session.history_step(bpy.context)
 
 
 def redo_once():
-    return undo.redo(bpy.context)
+    return session.history_step(bpy.context, redo=True)
 
 
 # ---------------------------------------------------------------------------
@@ -259,15 +292,15 @@ def select_mode(mode):
 
 
 def subdivide_selected(cuts=1):
-    return mesh.subdivide_selected(bpy.context, int(cuts))
+    return session.topology_edit(bpy.context, mesh.subdivide_selected, int(cuts))
 
 
 def extrude_selected(distance=0.02):
-    return mesh.extrude_selected(bpy.context, float(distance))
+    return session.topology_edit(bpy.context, mesh.extrude_selected, float(distance))
 
 
 def flip_normals_selected():
-    return mesh.flip_normals_selected(bpy.context)
+    return session.topology_edit(bpy.context, mesh.flip_normals_selected)
 
 
 def go_to_page(key):
@@ -329,3 +362,11 @@ def stop_vr():
     with bpy.context.temp_override(window=window, area=area, region=region):
         session.stop(bpy.context)
     return True
+
+
+def model(operation, apply=False, **options):
+    """Preview a detached mesh or publish an editable copy. Dimensions are millimetres."""
+    result = mesh.model(bpy.context, operation, apply=apply, **options)
+    if "object" in result:
+        session.invalidate_edits()
+    return result

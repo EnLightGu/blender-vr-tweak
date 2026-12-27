@@ -16,18 +16,21 @@ import time
 
 
 import bpy
+from . import resources
 from mathutils import Matrix, Quaternion, Vector
 
 FACE_W = 0.056
 FACE_H = 0.132
 BTN_DY = 0.0
 BTN_W = 0.054
-BTN_H = 0.013
+BTN_H = 0.011
 BTN_GAP = 0.002
 RADIUS = 0.14
 PAGE_Z = 0.0
 PANEL_TILT = 0.702
-ARROW_W = 0.040
+ARROW_W = 0.012
+ARROW_X = FACE_W / 2 - 0.007
+ARROW_Y = FACE_H / 2 - 0.010
 TIP_W = 0.145
 TIP_H = 0.052
 
@@ -99,6 +102,21 @@ PAGES = (
     )),
     ("help", "帮助", ()),
 )
+
+KEYS = tuple("7894561230.-") + ("←", "×", "?", "✓")
+_KEYPAD = ("digits", "数值", tuple((f"key{i}", label, "退格、取消、预览、确认 / Edit")
+                                 for i, label in enumerate(KEYS)))
+_CLASSIC = PAGES
+_HOME = ("home", "首页", (
+    ("undo", "撤销", "撤回一步 / Undo"),
+    ("redo", "重做", "恢复一步 / Redo"),
+    ("to_select", "选择", "选择工具 / Selection"),
+    ("axis", "约束", "循环自由和轴向 / Cycle axis"),
+    ("brush", "笔刷", "切换雕塑工具 / Brush mode"),
+    ("focus", "聚焦", "回到选区 / Focus"),
+))
+EN_SHORT.update(to_select="Select", axis="Axis", brush="Brush", focus="Focus")
+
 
 _OBJECTS = {"root": None, "carousel": None, "laser": None, "tip": None}
 _FACES = {}          # page_key -> {"matrix": Matrix, "objects": [...], "buttons": {...}, "title": obj}
@@ -200,6 +218,7 @@ def _font():
 
 
 def _link(context, parent, obj):
+    resources.own(obj)
     context.scene.collection.objects.link(obj)
     obj.parent = parent
     obj.hide_select = True
@@ -220,19 +239,19 @@ def _face_matrix(index):
 
 def _layout(count):
     """Single column, starting below the title so nothing overflows the card."""
-    cols = 1
-    rows = count
-    x0 = 0.0
-    y_top = FACE_H / 2.0 - 0.022 - BTN_H / 2.0
+    cols = 2 if count > 8 else 1
+    rows = count // cols
+    x0 = -FACE_W / 4 if cols == 2 else 0.0
+    y_top = FACE_H / 2.0 - 0.023 - BTN_H / 2.0
     return cols, rows, x0, y_top
 
 
 def _purge_stale(context):
     """Remove vrtweak_* objects saved by an earlier VR session."""
     for obj in list(bpy.data.objects):
-        if obj.name.startswith("vrtweak_"):
+        if resources.owned(obj):
             try:
-                bpy.data.objects.remove(obj, do_unlink=True)
+                resources.remove(obj)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -249,11 +268,20 @@ def _prune():
 
 
 def add(context):
+    global PAGES, _PAGE
     _prune()
     if _OBJECTS["root"] is not None:
         return
     _purge_stale(context)
+    _PAGE = 0
+    PAGES = _CLASSIC
+    if getattr(context.scene.vrtweak, "quick_home", False):
+        key, title, edits = _CLASSIC[1]
+        PAGES = (_HOME, _CLASSIC[0], (key, title, edits[2:] + edits[:2]), _CLASSIC[2])
+    if context.scene.vrtweak.keypad:
+        PAGES = tuple(_KEYPAD if p[0] == "help" else p for p in PAGES)
     root = bpy.data.objects.new("vrtweak_panel_root", None)
+    resources.own(root)
     context.scene.collection.objects.link(root)
     root.hide_render = True
     root.hide_select = True
@@ -262,6 +290,7 @@ def add(context):
     _ALL_OBJECTS.append(root)
 
     carousel = bpy.data.objects.new("vrtweak_panel_carousel", None)
+    resources.own(carousel)
     context.scene.collection.objects.link(carousel)
     carousel.parent = root
     carousel.hide_render = True
@@ -272,6 +301,7 @@ def add(context):
 
     for index, (page_key, page_title, items) in enumerate(PAGES):
         face = bpy.data.objects.new("vrtweak_face_" + page_key, None)
+        resources.own(face)
         context.scene.collection.objects.link(face)
         face.parent = None
 
@@ -285,15 +315,15 @@ def add(context):
             _link(context, face, _rounded("vrtweak_border_" + page_key, FACE_W + 0.005, FACE_H + 0.005, 0.012, BORDER_COLOR)),
         ]
         objects[-1].location = (0.0, 0.0, -0.002)
-        objects.append(_link(context, face, _text("vrtweak_title_" + page_key, page_title + " / " + {"select": "Select", "edit": "Edit", "view": "View", "help": "Help"}.get(page_key, ""), 0.0105, TITLE_COLOR, 0.0, FACE_H / 2 - 0.014)))
+        objects.append(_link(context, face, _text("vrtweak_title_" + page_key, page_title + " / " + {"home": "Home", "select": "Select", "edit": "Edit", "view": "View", "help": "Help"}.get(page_key, ""), 0.0048, TITLE_COLOR, 0.0, ARROW_Y)))
 
         buttons = {}
         if items:
             cols, rows, x0, y0 = _layout(len(items))
             for item_index, (key, label, desc) in enumerate(items):
-                x = x0 + (item_index % cols) * (BTN_W + BTN_GAP)
-                y = y0 - item_index * (BTN_H + BTN_GAP)
-                quad = _link(context, face, _rounded("vrtweak_btn_" + page_key + "_" + key, BTN_W, BTN_H, 0.006, BTN_IDLE))
+                x = x0 + (item_index % cols) * FACE_W / cols
+                y = y0 - (item_index // cols) * (BTN_H + BTN_GAP)
+                quad = _link(context, face, _rounded("vrtweak_btn_" + page_key + "_" + key, BTN_W / cols, BTN_H, 0.005, BTN_IDLE))
                 quad.location = (x, y, 0.001)
                 text = _link(context, face, _text("vrtweak_lbl_" + page_key + "_" + key, label + " " + EN_SHORT.get(key, EN.get(key, "")), 0.0080, TEXT_COLOR, x, y, 0.003))
                 buttons[key] = (quad, text, desc, label)
@@ -308,8 +338,8 @@ def add(context):
                 help_text.data.align_x = "LEFT"
                 objects.append(help_text)
 
-        for key, glyph, dx in (("prev", "«", -(FACE_W / 2 - 0.020)), ("next", "»", FACE_W / 2 - 0.020)):
-            y = FACE_H / 2 - 0.018
+        for key, glyph, dx in (("prev", "«", -(ARROW_X)), ("next", "»", ARROW_X)):
+            y = ARROW_Y
             quad = _link(context, face, _rounded("vrtweak_arrow_" + page_key + key, ARROW_W, ARROW_W, 0.005, BTN_IDLE))
             quad.location = (dx, y, 0.001)
             label = _link(context, face, _text("vrtweak_arrowlbl_" + page_key + key, glyph, 0.014, TEXT_COLOR, dx, y, 0.003))
@@ -327,6 +357,7 @@ def add(context):
     _OBJECTS["tip_desc"] = _link(context, root, _text("vrtweak_tip_desc", "", 0.0050, TIP_DESC, 0.0, FACE_H + 0.012, RADIUS + 0.006))
 
     laser = _line("vrtweak_panel_laser", 2, 0.0012, (0.22, 0.62, 1.0, 1.0))
+    resources.own(laser)
     context.scene.collection.objects.link(laser)
     laser.hide_select = True
     laser.hide_render = True
@@ -340,6 +371,8 @@ def _visible(visible, active_key=None):
     """Show root-level objects only; page contents are toggled by the page loop."""
     for obj in _ALL_OBJECTS:
         if obj in _PAGE_OBJECTS:
+            if not visible:
+                obj.hide_viewport = True
             continue          # handled per page every frame
         name = obj.name
         if name.startswith("vrtweak_tip") or name.startswith("vrtweak_panel_laser"):
@@ -371,7 +404,7 @@ def _page_matrix(grip_mat, index, carousel_angle, viewer=None):
     6.4 x 14.0 cm rectangle centred at grip + (grip_rot @ +Y) * 0.032.
     """
     rot = grip_mat.to_3x3()
-    face_index = (index + _PAGE) % 4
+    face_index = (index - _PAGE) % 4
     if face_index == 0:
         normal = (rot @ Vector((0.0, 1.0, 0.0))).normalized()    # +Y
     elif face_index == 1:
@@ -392,7 +425,7 @@ def _hit_face(matrix, origin, direction):
     inv = matrix.inverted()
     o = inv @ origin
     d = (inv.to_3x3() @ direction).normalized()
-    if abs(d.z) < 1e-6:
+    if d.z >= -1e-6:
         return None, None
     t = -o.z / d.z
     if t <= 0:
@@ -412,16 +445,16 @@ def _button_at(page_key, point):
         return None
     cols, rows, x0, y0 = _layout(len(items))
     for index, (key, label, desc) in enumerate(items):
-        x = x0 + (index % cols) * (BTN_W + BTN_GAP)
-        y = y0 - index * (BTN_H + BTN_GAP)
-        if abs(point.x - x) <= BTN_W / 2 and abs(point.y - y) <= BTN_H / 2:
+        x = x0 + (index % cols) * FACE_W / cols
+        y = y0 - (index // cols) * (BTN_H + BTN_GAP)
+        if abs(point.x - x) <= BTN_W / (2 * cols) and abs(point.y - y) <= BTN_H / 2:
             return key, label, desc
     return None
 
 
 def _arrow_at(page_key, point):
-    y = -0.090
-    for key, dx in (("prev", -(FACE_W / 2 - 0.020)), ("next", FACE_W / 2 - 0.020)):
+    y = ARROW_Y
+    for key, dx in (("prev", -(ARROW_X)), ("next", ARROW_X)):
         if abs(point.x - dx) <= ARROW_W / 2 and abs(point.y - y) <= ARROW_W / 2:
             return key
     return None
@@ -611,6 +644,87 @@ def prev_page():
     return go_to_page(PAGES[(_PAGE - 1) % len(PAGES)][0])
 
 
+_PANEL_NAMES = {
+    "root": "vrtweak_panel_root",
+    "carousel": "vrtweak_panel_carousel",
+    "tip": "vrtweak_tip_bg",
+    "tip_border": "vrtweak_tip_border",
+    "tip_name": "vrtweak_tip_name",
+    "tip_desc": "vrtweak_tip_desc",
+    "laser": "vrtweak_panel_laser",
+}
+
+
+def rebind():
+    """Re-point cached objects after native undo replaced their RNA wrappers."""
+    global _BOLD
+    lookup = bpy.data.objects
+
+    def find(name):
+        return lookup.get(name)
+
+    objects = {}
+    for key, name in _PANEL_NAMES.items():
+        obj = find(name)
+        if obj is None:
+            return False
+        objects[key] = obj
+    faces = {}
+    arrows = {}
+    page_objects = set()
+    all_objects = [objects["root"], objects["carousel"]]
+    for page_key, _title, items in PAGES:
+        face = find("vrtweak_face_" + page_key)
+        bg = find("vrtweak_bg_" + page_key)
+        border = find("vrtweak_border_" + page_key)
+        title = find("vrtweak_title_" + page_key)
+        if None in (face, bg, border, title):
+            return False
+        page_list = [bg, border, title]
+        buttons = {}
+        if items:
+            for key, label, desc in items:
+                quad = find("vrtweak_btn_" + page_key + "_" + key)
+                text_obj = find("vrtweak_lbl_" + page_key + "_" + key)
+                if quad is None or text_obj is None:
+                    return False
+                buttons[key] = (quad, text_obj, desc, label)
+                page_list.extend((quad, text_obj))
+        else:
+            for col in range(2):
+                text_obj = find("vrtweak_help_%s_%d" % (page_key, col))
+                if text_obj is None:
+                    return False
+                page_list.append(text_obj)
+        for side in ("prev", "next"):
+            quad = find("vrtweak_arrow_" + page_key + side)
+            label_obj = find("vrtweak_arrowlbl_" + page_key + side)
+            if quad is None or label_obj is None:
+                return False
+            arrows[(page_key, side)] = (quad, label_obj)
+            page_list.extend((quad, label_obj))
+        faces[page_key] = {"objects": page_list, "buttons": buttons, "face": face}
+        page_objects.add(face)
+        page_objects.update(page_list)
+        all_objects.append(face)
+        all_objects.extend(page_list)
+    all_objects.extend(objects[k] for k in ("tip", "tip_border", "tip_name", "tip_desc", "laser"))
+    _OBJECTS.update(objects)
+    _FACES.clear()
+    _FACES.update(faces)
+    _ARROWS.clear()
+    _ARROWS.update(arrows)
+    _PAGE_OBJECTS.clear()
+    _PAGE_OBJECTS.update(page_objects)
+    _ALL_OBJECTS[:] = all_objects
+    try:
+        if _BOLD is not None:
+            _BOLD.name
+    except ReferenceError:
+        _BOLD = None
+    return True
+
+
 def hide():
     global _HOVER, _PRESSED
     _visible(False)
@@ -626,7 +740,7 @@ def remove():
         except Exception:  # noqa: BLE001
             data = None
         try:
-            bpy.data.objects.remove(obj, do_unlink=True)
+            resources.remove(obj)
         except Exception:  # noqa: BLE001
             continue
         try:
@@ -637,6 +751,7 @@ def remove():
                     bpy.data.meshes.remove(data)
         except Exception:  # noqa: BLE001
             pass
+    _PAGE_OBJECTS.clear()
     _ALL_OBJECTS.clear()
     _FACES.clear()
     _ARROWS.clear()
